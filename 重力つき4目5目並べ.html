@@ -889,19 +889,45 @@ function showSound() { $('sound').textContent = soundOn ? '音：あり' : '音�
 $('sound').onclick = () => {
   soundOn = !soundOn; showSound();
   try { localStorage.setItem(SKEY, soundOn ? '1' : '0'); } catch (_) {}
-  if (!soundOn && fx) fxMute(fx);
+  if (soundOn) { // 鳴ることを確かめられるように、短い音を出す
+    unlockAudio();
+    if (ac) ac.resume().then(() => { const f = {}; [784, 1047, 1319].forEach((n, i) => tone(f, n, .22, .5, 'triangle', 0, i * .09)); setTimeout(() => fxMute(f), 900); }).catch(() => {});
+  } else {
+    if (fx) fxMute(fx);
+    if (hush) hush.pause();
+    try { if (navigator.audioSession) navigator.audioSession.type = 'auto'; } catch (_) {}
+  }
 };
 showSound();
 // ブラウザは操作の後でないと音を出せないので、盤やボタンに触れた時点で準備しておく
+// iPhoneの消音モードでは、合成音は「再生」扱いにしないと鳴らない。
+// audioSession がない古いiOSでは、無音の音声を流して同じ扱いにする
+let hush = null;
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+function playbackMode() {
+  try { if (navigator.audioSession) { navigator.audioSession.type = 'playback'; return; } } catch (_) {}
+  if (!isIOS) return;
+  if (!hush) {
+    const n = 8000, v = new DataView(new ArrayBuffer(44 + n)), s = (o, x) => [...x].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    s(0, 'RIFF'); v.setUint32(4, 36 + n, true); s(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true); s(36, 'data'); v.setUint32(40, n, true);
+    for (let i = 0; i < n; i++) v.setUint8(44 + i, 128);
+    hush = new Audio(URL.createObjectURL(new Blob([v.buffer], { type: 'audio/wav' })));
+    hush.loop = true; hush.setAttribute('playsinline', '');
+  }
+  if (hush.paused) hush.play().catch(() => {});
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden && hush) hush.pause(); });
 function unlockAudio() {
   if (!soundOn) return;
+  playbackMode();
   try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state !== 'running') ac.resume().catch(() => {}); } catch (_) {}
 }
-for (const t of ['pointerdown', 'pointerup', 'click', 'keydown']) document.addEventListener(t, unlockAudio, true);
+for (const t of ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']) document.addEventListener(t, unlockAudio, true);
 function fxBus(f) {
   if (!soundOn || !ac || ac.state !== 'running') return null;
   if (!f.bus) {
-    f.bus = ac.createGain(); f.bus.gain.value = 0.32;
+    f.bus = ac.createGain(); f.bus.gain.value = matchMedia('(pointer: coarse)').matches ? 0.75 : 0.32; // スマホの小さなスピーカーでは大きめに
     f.comp = ac.createDynamicsCompressor(); f.bus.connect(f.comp); f.comp.connect(ac.destination);
   }
   return f.bus;
