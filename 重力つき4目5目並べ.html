@@ -583,6 +583,9 @@ function changed() { clockReset(); preview = -1; msg = ''; refresh(); cpuKick();
 function doPlace(m, timed) {
   if (!G.place(m, timed)) return false;
   anim = still.matches ? null : { x: G.last.x, t0: performance.now() };
+  // 箱が着地する時刻に合わせて鳴らす
+  const row = Math.floor(G.last.x / G.b.C), dist = row < G.b.R ? rowY(row) + S : bh() - rowY(row);
+  sndPlace(G.last, anim ? (90 + Math.sqrt(dist) * 12) / 1000 : 0);
   changed();
   if (G.over) fxStart();
   return true;
@@ -883,17 +886,21 @@ const TEXT = '"BIZ UDPGothic","Hiragino Sans","Noto Sans JP","Yu Gothic UI",sans
 
 /* ----- 音（Web Audioで合成） ----- */
 const SKEY = 'gravity-line-sound';
-let ac = null, soundOn = true;
-try { soundOn = localStorage.getItem(SKEY) !== '0'; } catch (_) {}
-function showSound() { $('sound').textContent = soundOn ? '音：あり' : '音：なし'; $('sound').setAttribute('aria-pressed', soundOn); }
+let ac = null, soundOn = true, bgmOn = true;
+try { const v = localStorage.getItem(SKEY); soundOn = v !== '0'; bgmOn = v !== '2'; } catch (_) {}
+function showSound() { $('sound').textContent = !soundOn ? '音：なし' : bgmOn ? '音：全部' : '音：効果音'; }
 $('sound').onclick = () => {
-  soundOn = !soundOn; showSound();
-  try { localStorage.setItem(SKEY, soundOn ? '1' : '0'); } catch (_) {}
+  // 全部 → 効果音だけ → なし の順に切り替わる
+  if (!soundOn) soundOn = bgmOn = true; else if (bgmOn) bgmOn = false; else soundOn = false;
+  showSound(); bgmTick();
+  try { localStorage.setItem(SKEY, !soundOn ? '0' : bgmOn ? '1' : '2'); } catch (_) {}
+  if (soundOn && !bgmOn) return;
   if (soundOn) { // 鳴ることを確かめられるように、短い音を出す
     unlockAudio();
     if (ac) ac.resume().then(() => { const f = {}; [784, 1047, 1319].forEach((n, i) => tone(f, n, .22, .5, 'triangle', 0, i * .09)); setTimeout(() => fxMute(f), 900); }).catch(() => {});
   } else {
     if (fx) fxMute(fx);
+    fxMute(sfx);
     if (hush) hush.pause();
     try { if (navigator.audioSession) navigator.audioSession.type = 'auto'; } catch (_) {}
   }
@@ -924,43 +931,117 @@ function unlockAudio() {
   try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state !== 'running') ac.resume().catch(() => {}); } catch (_) {}
 }
 for (const t of ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']) document.addEventListener(t, unlockAudio, true);
+let hallBuf = null;
+const OUT = 0.8; // 音が重なっても割れないための余裕
 function fxBus(f) {
   if (!soundOn || !ac || ac.state !== 'running') return null;
   if (!f.bus) {
     f.bus = ac.createGain(); f.bus.gain.value = matchMedia('(pointer: coarse)').matches ? 0.75 : 0.32; // スマホの小さなスピーカーでは大きめに
-    f.comp = ac.createDynamicsCompressor(); f.bus.connect(f.comp); f.comp.connect(ac.destination);
+    f.bus.gain.value *= f.vol || 1;
+    f.comp = ac.createDynamicsCompressor(); f.bus.connect(f.comp); f.out = ac.createGain(); f.out.gain.value = OUT; f.comp.connect(f.out); f.out.connect(ac.destination);
+    if (f.hall) { // ホールのような響き
+      if (!hallBuf) { hallBuf = ac.createBuffer(2, ac.sampleRate * 2, ac.sampleRate); for (let c = 0; c < 2; c++) { const a = hallBuf.getChannelData(c); for (let i = 0; i < a.length; i++) a[i] = (Math.random() * 2 - 1) * (1 - i / a.length) ** 3; } }
+      f.rev = ac.createConvolver(); f.rev.buffer = hallBuf; const g = ac.createGain(); g.gain.value = .45; f.bus.connect(f.rev); f.rev.connect(g); g.connect(f.comp);
+    }
   }
   return f.bus;
 }
 function fxMute(f) {
   if (!f.bus) return;
-  const b = f.bus, c = f.comp; f.bus = null;
+  const b = f.bus, c = f.out, r = f.rev; f.bus = f.rev = null;
   b.gain.setTargetAtTime(0, ac.currentTime, 0.04);
-  setTimeout(() => { b.disconnect(); c.disconnect(); }, 400);
+  setTimeout(() => { b.disconnect(); c.disconnect(); if (r) r.disconnect(); }, 400);
 }
-function tone(f, freq, dur, vol, type, to, delay) {
+function tone(f, freq, dur, vol, type, to, delay, attack) {
   const bus = fxBus(f); if (!bus) return;
   const t = ac.currentTime + (delay || 0), o = ac.createOscillator(), g = ac.createGain();
   o.type = type || 'square'; o.frequency.setValueAtTime(freq, t);
   if (to) o.frequency.exponentialRampToValueAtTime(to, t + dur);
-  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.008); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + (attack || 0.008)); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
   o.connect(g); g.connect(bus); o.start(t); o.stop(t + dur + 0.02);
 }
 let noiseBuf = null;
-function noise(f, dur, vol, from, to) {
+function noise(f, dur, vol, from, to, delay, type) {
   const bus = fxBus(f); if (!bus) return;
   if (!noiseBuf) { noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate); const a = noiseBuf.getChannelData(0); for (let i = 0; i < a.length; i++) a[i] = Math.random() * 2 - 1; }
-  const t = ac.currentTime, s = ac.createBufferSource(), l = ac.createBiquadFilter(), g = ac.createGain();
-  s.buffer = noiseBuf; l.type = 'lowpass'; l.frequency.setValueAtTime(from, t); l.frequency.exponentialRampToValueAtTime(to, t + dur);
+  const t = ac.currentTime + (delay || 0), s = ac.createBufferSource(), l = ac.createBiquadFilter(), g = ac.createGain();
+  s.buffer = noiseBuf; l.type = type || 'lowpass'; l.frequency.setValueAtTime(from, t); l.frequency.exponentialRampToValueAtTime(to, t + dur);
   g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
   s.connect(l); l.connect(g); g.connect(bus); s.start(t); s.stop(t + dur);
 }
 function sndBoom(f) { noise(f, 1.5, 1, 7000, 90); tone(f, 170, 1.1, 1, 'sine', 32); tone(f, 90, .7, .5, 'triangle', 40); }
-function sndFanfare(f, up) {
-  const k = 2 ** (up / 12), seq = [[523, 0], [523, .11], [523, .22], [659, .33], [784, .5], [1047, .67]];
-  for (const [n, t] of seq) { tone(f, n * k, t > .6 ? 1 : .16, .3, 'square', 0, t); tone(f, n * k * 1.5, t > .6 ? 1 : .16, .16, 'sawtooth', 0, t); tone(f, n * k / 2, t > .6 ? 1 : .16, .3, 'triangle', 0, t); }
+const hz = m => 440 * 2 ** ((m - 69) / 12); // 音の番号（60=ド）→ 周波数
+// 金管: 少しずらした3つの音を重ね、明るさを開いて閉じる
+function brass(f, m, dur, vol, delay) {
+  const bus = fxBus(f); if (!bus) return;
+  const t = ac.currentTime + (delay || 0), l = ac.createBiquadFilter(), g = ac.createGain(), end = t + dur + .18;
+  l.type = 'lowpass'; l.Q.value = 1; l.frequency.setValueAtTime(500, t); l.frequency.exponentialRampToValueAtTime(5200, t + .07); l.frequency.exponentialRampToValueAtTime(1800, t + dur);
+  g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + .025); g.gain.setValueAtTime(vol, t + Math.max(.03, dur * .7)); g.gain.exponentialRampToValueAtTime(.0001, end);
+  for (const c of [-9, 0, 9]) { const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = hz(m); o.detune.value = c; o.connect(l); o.start(t); o.stop(end + .02); }
+  l.connect(g); g.connect(bus);
+}
+function bell(f, m, vol, delay) { tone(f, hz(m), 1.1, vol, 'sine', 0, delay); tone(f, hz(m) * 2.76, .5, vol * .4, 'sine', 0, delay); tone(f, hz(m) * 5.4, .2, vol * .2, 'sine', 0, delay); }
+function kick(f, vol, delay) { tone(f, 160, .28, vol, 'sine', 42, delay); }
+function snare(f, vol, delay) { noise(f, .16, vol, 1400, 900, delay, 'highpass'); tone(f, 210, .09, vol * .6, 'triangle', 130, delay); }
+function crash(f, vol, delay) { noise(f, 1.9, vol, 6000, 3500, delay, 'highpass'); }
+function stab(f, chord, bass, dur, delay, v) { chord.forEach(m => brass(f, m, dur, .13 * v, delay)); brass(f, bass, dur, .2 * v, delay); tone(f, hz(bass), dur + .2, .5 * v, 'triangle', 0, delay); }
+// 勝利の前半: ファンファーレから、半音ずつせり上がる和音で次の爆発へつなぐ（2.4秒）
+const FAN = [[0, .12, [60, 64, 67], 36, 72], [.3, .08, [60, 64, 67], 36, 72], [.4, .08, [60, 64, 67], 36, 72], [.5, .08, [60, 64, 67], 36, 72],
+  [.6, .5, [64, 67, 72], 36, 76], [1.2, .26, [65, 69, 72], 41, 77], [1.5, .42, [63, 68, 72], 44, 80], [1.95, .42, [65, 70, 74], 46, 82]];
+// 勝利の後半: 行進曲ふうの合奏（0.9秒 × 4）と、最後の大きな和音
+const MARCH = [[[60, 64, 67], 36, [84, 0, 79, 84, 88, 0]], [[59, 62, 67], 43, [86, 0, 83, 79, 86, 0]], [[60, 64, 69], 45, [88, 0, 84, 81, 88, 89]], [[60, 65, 69], 41, [91, 0, 89, 0, 86, 83]]];
+function fanfareCues(q, f, T) {
+  const at = (s, fn) => q(s - .12, () => fn(Math.max(0, s - f.t))); // 少し前に予約して、拍をそろえる
+  for (const [s, dur, ch, b, top] of FAN) at(T + s, d => { stab(f, ch, b, dur, d, 1); brass(f, top, dur, .2, d); kick(f, .8, d); if (dur > .2) { crash(f, .22, d); bell(f, top + 12, .2, d); } else snare(f, .3, d); });
+}
+function marchCues(q, f, T) {
+  const at = (s, fn) => q(s - .12, () => fn(Math.max(0, s - f.t)));
+  MARCH.forEach(([ch, b, mel], i) => at(T + i * .9, d => {
+    ch.forEach(m => { brass(f, m, .8, .085, d); tone(f, hz(m + 12), .9, .07, 'sine', 0, d, .12); });
+    mel.forEach((m, j) => { if (m) { const L = mel[j + 1] === 0 ? .27 : .13; brass(f, m - 12, L, .19, d + j * .15); tone(f, hz(m), L + .05, .1, 'square', 0, d + j * .15); } });
+    for (let j = 0; j < 6; j++) { tone(f, hz(b + (j % 2 ? 12 : 0)), .14, .45, 'triangle', 0, d + j * .15); noise(f, .05, .12, 8000, 7000, d + j * .15, 'highpass'); }
+    for (let j = 0; j < 8; j++) bell(f, ch[j % 3] + 24 + (j > 2 && j < 6 ? 12 : 0), .07, d + j * .1125); // きらきらした分散和音
+    kick(f, .9, d); kick(f, .7, d + .45); snare(f, .4, d + .3); snare(f, .4, d + .75); if (i % 2 === 0) crash(f, .2, d);
+  }));
+  at(T + 3.6, d => { // 最後の和音
+    stab(f, [60, 64, 67, 72], 36, 1.7, d, 1.15); brass(f, 84, 1.7, .17, d); brass(f, 79, 1.7, .12, d); crash(f, .4, d); kick(f, 1, d);
+    [84, 88, 91, 96, 100, 103].forEach((m, j) => bell(f, m, .13, d + j * .08)); for (let j = 0; j < 9; j++) kick(f, .3 + j * .03, d + .1 + j * .08);
+  });
 }
 
+/* 箱を置く音。落ちる間は、上側なら音が下がり、下側なら上がる。着地で「コトッ」 */
+const sfx = {};
+function sndPlace(e, fall) {
+  const up = e.m >= G.b.C, k = e.color === BLACK ? 1 : 1.35;
+  if (fall > .05) tone(sfx, up ? 300 : 760, fall, .09, 'sine', up ? 760 : 300, 0, fall * .5);
+  tone(sfx, 330 * k, .11, .85, 'triangle', 120 * k, fall); tone(sfx, 1250 * k, .035, .3, 'square', 700 * k, fall); noise(sfx, .06, .7, 3200, 500, fall);
+  tone(sfx, 165 * k, .07, .3, 'triangle', 90 * k, fall + .085); // 小さくはねる
+}
+
+/* 対局中のBGM（16小節のくり返し、約37秒） */
+const BGM_CH = [[57, 60, 64], [53, 57, 60], [48, 52, 55], [55, 59, 62], [57, 60, 64], [53, 57, 60], [50, 53, 57], [52, 56, 59], [53, 57, 60], [55, 59, 62], [52, 55, 59], [57, 60, 64], [53, 57, 60], [55, 59, 62], [57, 60, 64], [57, 60, 64]];
+const BGM_MEL = [[72, 0, 0, 74, 76, 0, 74, 72], [74, 0, 0, 71, 67, 0, 71, 74], [76, 0, 0, 79, 76, 0, 74, 71], [72, 0, 0, 0, 69, 0, 0, 0], [69, 0, 72, 0, 76, 0, 74, 72], [74, 0, 79, 0, 76, 74, 71, 0], [72, 0, 71, 0, 69, 0, 0, 0], []];
+const BGM_STEP = .288;
+let bgm = null;
+function bgmStep(f, n, d) {
+  const bar = Math.floor(n / 8) % 16, s = n % 8, ch = BGM_CH[bar], m = bar > 7 && BGM_MEL[bar - 8][s];
+  if (s === 0) ch.forEach(x => tone(f, hz(x), BGM_STEP * 8.4, .1, 'sine', 0, d, .5));
+  if (s === 0 || s === 3 || s === 6) tone(f, hz(ch[0] - (ch[0] > 52 ? 12 : 0)), .42, .34, 'triangle', 0, d);
+  tone(f, hz([ch[0], ch[2], ch[1], ch[2], ch[0] + 12, ch[2], ch[1], ch[2]][s] + 12), .34, .13, 'triangle', 0, d);
+  if (m) { tone(f, hz(m), .7, .2, 'triangle', 0, d); tone(f, hz(m) * 2, .3, .05, 'sine', 0, d); }
+  if (s % 4 === 0) kick(f, .26, d);
+  if (s % 2) noise(f, .035, .06, 8000, 7000, d, 'highpass');
+}
+// 対局中で、決着の演出が出ていない間だけ鳴らす
+function bgmTick() {
+  const on = soundOn && bgmOn && ac && ac.state === 'running' && G && !G.over && !fx && !document.hidden;
+  if (!on) { if (bgm) { fxMute(bgm); bgm = null; } return; }
+  if (!bgm) bgm = { vol: .5, n: 0, next: ac.currentTime + .15 };
+  if (bgm.next < ac.currentTime) bgm.next = ac.currentTime + .05; // 遅れたら、まとめて鳴らさず続きから
+  while (bgm.next < ac.currentTime + .4) { bgmStep(bgm, bgm.n++, bgm.next - ac.currentTime); bgm.next += BGM_STEP; }
+}
+setInterval(bgmTick, 120);
+document.addEventListener('visibilitychange', bgmTick);
 /* ----- 部品（事前に描いておく光と玉） ----- */
 function sprite(size, paint) { const c = document.createElement('canvas'); c.width = c.height = size; paint(c.getContext('2d'), size); return c; }
 const GLOW = Array.from({ length: 12 }, (_, i) => sprite(64, (g, s) => {
@@ -985,8 +1066,8 @@ function fxStart() {
     // 拡大中で勝った並びが画面の外なら、全体表示に戻す
     if (cells.some(x => { const p = cellXY(x), r = $('stage').getBoundingClientRect(); return p.x < r.left || p.x > r.right || p.y < r.top || p.y > r.bottom; })) { fitted = true; fitView(); draw(); }
   }
-  fx = { t: -wait, prev: 0, raf: 0, calm, cells, name, color, cpuWon, draw: G.draw, n: G.cfg.n, parts: [], rings: [], shake: 0, flash: 0, cues: [], bus: null, spawn: 0, tick: 0 };
-  fx.end = calm ? 4.5 : fx.draw ? 3.6 : 11;
+  fx = { t: -wait, prev: 0, raf: 0, calm, cells, name, color, cpuWon, draw: G.draw, n: G.cfg.n, parts: [], rings: [], shake: 0, flash: 0, cues: [], bus: null, hall: true, spawn: 0, tick: 0 };
+  fx.end = calm ? 4.5 : fx.draw ? 3.6 : 13;
   buildCues(fx);
   fcv.hidden = false; fxSize();
   document.documentElement.style.overflow = 'hidden';
@@ -1039,7 +1120,11 @@ function bigBang(f, k) {
 }
 function buildCues(f) {
   const q = (t, fn) => f.cues.push({ t, fn });
-  if (f.calm) { q(.1, () => f.draw ? tone(f, 392, .8, .3, 'triangle') : sndFanfare(f, 0)); return; }
+  if (f.calm) {
+    if (f.draw) q(.1, () => tone(f, 392, .8, .3, 'triangle'));
+    else { fanfareCues(q, f, .2); q(2.5, () => { stab(f, [60, 64, 67, 72], 36, 1.2, .1, 1); crash(f, .3, .1); }); }
+    return;
+  }
   if (f.draw) {
     q(.3, () => { sndBoom(f); f.shake = .5; ring(f, fw / 2, fh * .45, fw * .8, 14, 6); burst(f, fw / 2, fh * .45, 90, fw * .7, 6); });
     q(.8, () => { tone(f, 392, .3, .3); tone(f, 330, .3, .3, 'square', 0, .25); tone(f, 262, .8, .3, 'square', 0, .5); });
@@ -1050,20 +1135,23 @@ function buildCues(f) {
   f.cells.forEach((x, i) => q(.35 + i * gap, () => {
     const p = cellXY(x), n = 523 * 2 ** ([0, 2, 4, 7, 9, 12, 14, 16, 19][Math.min(i, 8)] / 12);
     ring(f, p.x, p.y, 260, 7, 1); burst(f, p.x, p.y, 26, 420, 1); f.shake = .16;
-    tone(f, n, .4, .4, 'square'); tone(f, n * 2, .5, .25, 'triangle'); noise(f, .12, .3, 5000, 800);
+    tone(f, n, .4, .3, 'square'); tone(f, n * 2, .5, .25, 'triangle'); noise(f, .12, .3, 5000, 800); kick(f, .6); bell(f, 84 + [0, 2, 4, 7, 9, 12, 14, 16, 19][Math.min(i, 8)], .3);
   }));
   // リール
   q(REEL, () => { f.shake = .3; noise(f, .5, .7, 400, 6000); tone(f, 110, .4, .6, 'sawtooth', 440); });
   for (const s of STOP.slice(0, 2)) q(s, () => { f.shake = .35; tone(f, 130, .25, .9, 'square', 60); tone(f, 1568, .4, .3, 'triangle'); noise(f, .15, .7, 3000, 300); burst(f, fw / 2, fh * .45, 30, 600, 1); });
   q(STOP[1] + .15, () => { for (let i = 0; i < 9; i++) tone(f, 440 * 2 ** (i / 12), .16, .22, 'sawtooth', 660 * 2 ** (i / 12), i * .17); });
-  q(BOOM, () => { bigBang(f, 1); sndFanfare(f, 0); });
+  // 溜め: だんだん速く大きくなる太鼓と、せり上がる風の音
+  q(STOP[1] + .1, () => { noise(f, 1.65, .02, 300, 300); for (let i = 0, s = 0; s < 1.6; i++) { snare(f, .06 + s * .2, s); s += .17 - s * .075; } });
+  q(STOP[1] + .5, () => { for (let i = 0; i < 6; i++) noise(f, .22, .05 + i * .05, 500 + i * 700, 1200 + i * 900, i * .2, 'bandpass'); });
+  q(BOOM, () => { bigBang(f, 1); crash(f, .5); for (let i = 0; i < 3; i++) tone(f, 900, .16, .22, 'sawtooth', 3400, i * .17); }); // キュインキュイン
+  fanfareCues(q, f, BOOM);
   for (let i = 0; i < 4; i++) q(BOOM + .12 + i * .13, () => { f.shake = Math.max(f.shake, .55); });
   q(BOOM2 - .5, () => { tone(f, 220, .5, .4, 'sawtooth', 1760); });
-  q(BOOM2, () => { bigBang(f, 1.3); sndFanfare(f, 5); });
-  // 大当り中の音楽と花火
-  const mel = [0, 4, 7, 12, 7, 12, 16, 12, 5, 9, 12, 17, 12, 17, 21, 17];
-  for (let i = 0; i < 26; i++) q(BOOM + 1.1 + i * .15 + (i > 7 ? .95 : 0), () => { const n = 523 * 2 ** (mel[i % 16] / 12); tone(f, n, .13, .16, 'square'); if (i % 2 === 0) tone(f, n / 4, .14, .35, 'triangle'); });
-  for (let i = 0; i < 11; i++) q(BOOM + .5 + i * .42, () => {
+  q(BOOM2, () => { bigBang(f, 1.3); crash(f, .6); });
+  marchCues(q, f, BOOM2);
+  // 花火
+  for (let i = 0; i < 15; i++) q(BOOM + .5 + i * .42, () => {
     const x = rand(.1, .9) * fw, y = rand(.1, .75) * fh, h = Math.floor(rand(0, 12));
     ring(f, x, y, 330, 5, h); burst(f, x, y, fw < 600 ? 34 : 60, rand(420, 720), h); noise(f, .35, .3, 2500, 200);
   });
