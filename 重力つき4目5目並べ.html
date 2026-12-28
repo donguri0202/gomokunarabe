@@ -1009,15 +1009,30 @@ function kick(f, vol, delay) { tone(f, 160, .28, vol, 'sine', 42, delay); }
 function snare(f, vol, delay) { noise(f, .16, vol, 1400, 900, delay, 'highpass'); tone(f, 210, .09, vol * .6, 'triangle', 130, delay); }
 function crash(f, vol, delay) { noise(f, 1.9, vol, 6000, 3500, delay, 'highpass'); }
 function stab(f, chord, bass, dur, delay, v) { chord.forEach(m => brass(f, m, dur, .13 * v, delay)); brass(f, bass, dur, .2 * v, delay); tone(f, hz(bass), dur + .2, .5 * v, 'triangle', 0, delay); }
-// 勝利の前半: ファンファーレから、半音ずつせり上がる和音で次の爆発へつなぐ（2.4秒）
-const FAN = [[0, .12, [60, 64, 67], 36, 72], [.3, .08, [60, 64, 67], 36, 72], [.4, .08, [60, 64, 67], 36, 72], [.5, .08, [60, 64, 67], 36, 72],
-  [.6, .5, [64, 67, 72], 36, 76], [1.2, .26, [65, 69, 72], 41, 77], [1.5, .42, [63, 68, 72], 44, 80], [1.95, .42, [65, 70, 74], 46, 82]];
-// 勝利の後半: 行進曲ふうの合奏（0.9秒 × 4）と、最後の大きな和音
-const MARCH = [[[60, 64, 67], 36, [84, 0, 79, 84, 88, 0]], [[59, 62, 67], 43, [86, 0, 83, 79, 86, 0]], [[60, 64, 69], 45, [88, 0, 84, 81, 88, 89]], [[60, 65, 69], 41, [91, 0, 89, 0, 86, 83]]];
-function fanfareCues(q, f, T) {
-  const at = (s, fn) => q(s - .12, () => fn(Math.max(0, s - f.t))); // 少し前に予約して、拍をそろえる
-  for (const [s, dur, ch, b, top] of FAN) at(T + s, d => { stab(f, ch, b, dur, d, 1); brass(f, top, dur, .2, d); kick(f, .8, d); if (dur > .2) { crash(f, .22, d); bell(f, top + 12, .2, d); } else snare(f, .3, d); });
+// 「ギュイーン」: 音程と明るさを一気にせり上げ、ふるわせながら伸ばし、最後に「ン」と閉じる
+let driveCurve = null;
+function guin(f, dur, vol, delay, lo, hi) {
+  const bus = fxBus(f); if (!bus) return;
+  if (!driveCurve) driveCurve = Float32Array.from({ length: 1025 }, (_, i) => Math.tanh((i / 512 - 1) * 3.2));
+  const t = ac.currentTime + (delay || 0), up = Math.min(.24, dur * .55), end = t + dur, tail = Math.min(.2, dur * .3);
+  const l = ac.createBiquadFilter(), d = ac.createWaveShaper(), g = ac.createGain(), v = ac.createOscillator(), vg = ac.createGain();
+  l.type = 'lowpass'; l.Q.value = 11;
+  l.frequency.setValueAtTime(lo * 1.6, t); l.frequency.exponentialRampToValueAtTime(hi * 3.4, t + up); l.frequency.setValueAtTime(hi * 3.4, end - tail); l.frequency.exponentialRampToValueAtTime(hi * .7, end);
+  d.curve = driveCurve;
+  g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + .02); g.gain.setValueAtTime(vol, end - tail); g.gain.exponentialRampToValueAtTime(.0001, end);
+  v.frequency.value = 15; vg.gain.setValueAtTime(0, t + up); vg.gain.linearRampToValueAtTime(70, t + up + .25); v.connect(vg); v.start(t); v.stop(end + .02);
+  for (const [k, type, c, a] of [[1, 'sawtooth', -11, .3], [1, 'sawtooth', 11, .3], [2, 'square', 0, .13]]) {
+    const o = ac.createOscillator(), og = ac.createGain(); o.type = type; o.detune.value = c; vg.connect(o.detune); og.gain.value = a;
+    o.frequency.setValueAtTime(lo * k, t); o.frequency.exponentialRampToValueAtTime(hi * k, t + up); o.frequency.exponentialRampToValueAtTime(hi * 1.12 * k, end - tail); o.frequency.exponentialRampToValueAtTime(hi * .8 * k, end);
+    o.connect(og); og.connect(l); o.start(t); o.stop(end + .02);
+  }
+  l.connect(d); d.connect(g); g.connect(bus);
 }
+// 勝利の合図「ギュイン、ギュイーーーン!!!」（2つ目は GUIN2 秒後から GUINLEN 秒のびる）
+const GUIN2 = .5, GUINLEN = 2;
+function winGuin(f, delay) { guin(f, .42, .7, delay, 260, 1250); guin(f, GUINLEN, .8, delay + GUIN2, 240, 1560); }
+// ギュイーンに続く、行進曲ふうの合奏（0.9秒 × 4）と、最後の大きな和音
+const MARCH = [[[60, 64, 67], 36, [84, 0, 79, 84, 88, 0]], [[59, 62, 67], 43, [86, 0, 83, 79, 86, 0]], [[60, 64, 69], 45, [88, 0, 84, 81, 88, 89]], [[60, 65, 69], 41, [91, 0, 89, 0, 86, 83]]];
 function marchCues(q, f, T) {
   const at = (s, fn) => q(s - .12, () => fn(Math.max(0, s - f.t)));
   MARCH.forEach(([ch, b, mel], i) => at(T + i * .9, d => {
@@ -1090,8 +1105,8 @@ function fxStart() {
     // 拡大中で勝った並びが画面の外なら、全体表示に戻す
     if (cells.some(x => { const p = cellXY(x), r = $('stage').getBoundingClientRect(); return p.x < r.left || p.x > r.right || p.y < r.top || p.y > r.bottom; })) { fitted = true; fitView(); draw(); }
   }
-  fx = { t: -wait, prev: 0, raf: 0, calm, cells, name, color, cpuWon, draw: G.draw, n: G.cfg.n, parts: [], rings: [], shake: 0, flash: 0, cues: [], bus: null, hall: true, spawn: 0, tick: 0 };
-  fx.end = calm ? 4.5 : fx.draw ? 3.6 : 13;
+  fx = { t: -wait, prev: 0, raf: 0, calm, cells, name, color, cpuWon, draw: G.draw, n: G.cfg.n, parts: [], rings: [], shake: 0, flash: 0, cues: [], bus: null, hall: true, spawn: 0 };
+  fx.end = calm ? 4.5 : fx.draw ? 3.6 : SONG + 5.6;
   buildCues(fx);
   fcv.hidden = false; fxSize();
   document.documentElement.style.overflow = 'hidden';
@@ -1133,7 +1148,8 @@ function confetti(f, n) { for (let i = 0; i < n; i++) add(f, { k: 'paper', x: ra
 function ring(f, x, y, sp, w, hue) { f.rings.push({ x, y, sp, w, hue, age: 0 }); }
 
 /* ----- 台本: 時刻ごとの出来事 ----- */
-const REEL = 2.0, STOP = [2.8, 3.4, 5.2], BOOM = 5.2, BOOM2 = 7.6;
+// 並びが点灯 → CHARGE: 溜め → BOOM: 虹色の爆発と「ギュイン」 → BOOM2: もっと大きな爆発と「ギュイーーーン」 → SONG: 合奏
+const CHARGE = 1.75, BOOM = 2.7, BOOM2 = BOOM + GUIN2, SONG = BOOM2 + GUINLEN - .1;
 function bigBang(f, k) {
   const m = Math.hypot(fw, fh), x = fw / 2, y = fh * .45;
   f.flash = 1; f.shake = 1.1 * k;
@@ -1146,7 +1162,7 @@ function buildCues(f) {
   const q = (t, fn) => f.cues.push({ t, fn });
   if (f.calm) {
     if (f.draw) q(.1, () => tone(f, 392, .8, .3, 'triangle'));
-    else { fanfareCues(q, f, .2); q(2.5, () => { stab(f, [60, 64, 67, 72], 36, 1.2, .1, 1); crash(f, .3, .1); }); }
+    else { q(.2, () => winGuin(f, .02)); q(2.6, () => { stab(f, [60, 64, 67, 72], 36, 1.2, .1, 1); crash(f, .3, .1); }); }
     return;
   }
   if (f.draw) {
@@ -1161,19 +1177,18 @@ function buildCues(f) {
     ring(f, p.x, p.y, 260, 7, 1); burst(f, p.x, p.y, 26, 420, 1); f.shake = .16;
     tone(f, n, .4, .3, 'square'); tone(f, n * 2, .5, .25, 'triangle'); noise(f, .12, .3, 5000, 800); kick(f, .6); bell(f, 84 + [0, 2, 4, 7, 9, 12, 14, 16, 19][Math.min(i, 8)], .3);
   }));
-  // リール
-  q(REEL, () => { f.shake = .3; noise(f, .5, .7, 400, 6000); tone(f, 110, .4, .6, 'sawtooth', 440); });
-  for (const s of STOP.slice(0, 2)) q(s, () => { f.shake = .35; tone(f, 130, .25, .9, 'square', 60); tone(f, 1568, .4, .3, 'triangle'); noise(f, .15, .7, 3000, 300); burst(f, fw / 2, fh * .45, 30, 600, 1); });
-  q(STOP[1] + .15, () => { for (let i = 0; i < 9; i++) tone(f, 440 * 2 ** (i / 12), .16, .22, 'sawtooth', 660 * 2 ** (i / 12), i * .17); });
   // 溜め: だんだん速く大きくなる太鼓と、せり上がる風の音
-  q(STOP[1] + .1, () => { noise(f, 1.65, .02, 300, 300); for (let i = 0, s = 0; s < 1.6; i++) { snare(f, .06 + s * .2, s); s += .17 - s * .075; } });
-  q(STOP[1] + .5, () => { for (let i = 0; i < 6; i++) noise(f, .22, .05 + i * .05, 500 + i * 700, 1200 + i * 900, i * .2, 'bandpass'); });
-  q(BOOM, () => { bigBang(f, 1); crash(f, .5); for (let i = 0; i < 3; i++) tone(f, 900, .16, .22, 'sawtooth', 3400, i * .17); }); // キュインキュイン
-  fanfareCues(q, f, BOOM);
-  for (let i = 0; i < 4; i++) q(BOOM + .12 + i * .13, () => { f.shake = Math.max(f.shake, .55); });
-  q(BOOM2 - .5, () => { tone(f, 220, .5, .4, 'sawtooth', 1760); });
-  q(BOOM2, () => { bigBang(f, 1.3); crash(f, .6); });
-  marchCues(q, f, BOOM2);
+  q(CHARGE, () => {
+    for (let i = 0, s = 0; s < .9; i++) { snare(f, .08 + s * .3, s); s += .13 - s * .07; }
+    for (let i = 0; i < 4; i++) noise(f, .24, .08 + i * .06, 500 + i * 900, 1300 + i * 1200, i * .2, 'bandpass');
+  });
+  q(BOOM - .1, () => winGuin(f, Math.max(0, BOOM - f.t))); // 少し前に予約して、爆発とそろえる
+  q(BOOM, () => { bigBang(f, .8); crash(f, .3); });
+  q(BOOM2, () => { bigBang(f, 1.4); crash(f, .4); });
+  for (let i = 0; i < 9; i++) q(BOOM2 + .2 + i * .2, () => { // 音がのびる間、虹の輪が広がり続ける
+    f.shake = Math.max(f.shake, .4); ring(f, fw / 2, fh * .45, Math.hypot(fw, fh) * .75, 20, i * 5 % 12);
+  });
+  marchCues(q, f, SONG);
   // 花火
   for (let i = 0; i < 15; i++) q(BOOM + .5 + i * .42, () => {
     const x = rand(.1, .9) * fw, y = rand(.1, .75) * fh, h = Math.floor(rand(0, 12));
@@ -1205,10 +1220,9 @@ function fxStep(f, dt) {
       if (Math.random() < .35) tone(f, rand(2400, 5200), .07, .07, 'triangle');
     }
   }
-  if (!f.draw && !f.calm && t > REEL && t < BOOM) { f.tick += dt; if (f.tick > .075) { f.tick = 0; tone(f, t > STOP[1] ? 700 : 950, .03, .1, 'square'); } }
-  if (!f.draw && !f.calm && t > STOP[1] && t < BOOM) { // 溜め: 光が中央へ吸い込まれる
+  if (!f.draw && !f.calm && t > CHARGE && t < BOOM - .1) { // 溜め: 光が中央へ吸い込まれる
     const a = rand(0, 6.283), d = Math.max(fw, fh) * .6;
-    add(f, { x: fw / 2 + Math.cos(a) * d, y: fh * .45 + Math.sin(a) * d, vx: -Math.cos(a) * d * 1.5, vy: -Math.sin(a) * d * 1.5, g: 0, drag: 0, life: .62, r: rand(8, 16), hue: [0, 1, 10][Math.floor(rand(0, 3))] });
+    add(f, { x: fw / 2 + Math.cos(a) * d, y: fh * .45 + Math.sin(a) * d, vx: -Math.cos(a) * d * 1.5, vy: -Math.sin(a) * d * 1.5, g: 0, drag: 0, life: .62, r: rand(8, 16), hue: Math.floor(rand(0, 12)) });
   }
   for (const p of f.parts) {
     p.age += dt; const k = Math.exp(-p.drag * dt);
@@ -1219,7 +1233,7 @@ function fxStep(f, dt) {
   for (const r of f.rings) r.age += dt;
   f.rings = f.rings.filter(r => r.age < 1);
   f.shake = Math.max(0, f.shake - dt * 1.3); f.flash = Math.max(0, f.flash - dt * 1.9);
-  const tension = !f.draw && !f.calm && t > STOP[1] && t < BOOM ? (t - STOP[1]) / (BOOM - STOP[1]) * .22 : 0;
+  const tension = !f.draw && !f.calm && t > CHARGE && t < BOOM ? (t - CHARGE) / (BOOM - CHARGE) * .22 : 0;
   const s = Math.max(f.shake, tension) * (fw < 600 ? 13 : 20);
   $('game').style.transform = s > .2 ? `translate(${rand(-s, s).toFixed(1)}px,${rand(-s, s).toFixed(1)}px) rotate(${(rand(-s, s) * .04).toFixed(2)}deg)` : '';
 }
@@ -1264,46 +1278,16 @@ function bigText(str, y, size, maxW, t, style, step) {
     fc.restore();
   }
 }
-function drawReels(f) {
-  const t = f.t, p = clamp01((t - REEL) / .28), out = clamp01((t - BOOM - .1) / .3);
-  if (p <= 0 || out >= 1) return;
-  const w = Math.min(fw * .9, 640, fh * 1.1), h = w * .46, k = (3 - 2 * outBack(p)) * (1 + out * 1.6);
-  fc.save(); fc.translate(fw / 2, fh * .45); fc.scale(k, k); fc.globalAlpha = p * (1 - out);
-  const g = fc.createLinearGradient(0, -h / 2, 0, h / 2);
-  g.addColorStop(0, '#fff3a8'); g.addColorStop(.25, '#e2a200'); g.addColorStop(.5, '#8f4d00'); g.addColorStop(.75, '#ffcb2e'); g.addColorStop(1, '#9a5200');
-  fc.beginPath(); fc.roundRect(-w / 2, -h / 2, w, h, h * .12); fc.fillStyle = g; fc.fill(); fc.lineWidth = 3; fc.strokeStyle = '#3b1500'; fc.stroke();
-  // 縁を走る電飾
-  const N = 34, m = h * .055;
+// 画面のふちを走る虹色の電飾
+function drawLamps(on, t) {
+  const m = 13, gap = fw < 600 ? 30 : 38, a = fw - 2 * m, b = fh - 2 * m, per = 2 * (a + b), N = Math.round(per / gap);
+  fc.globalCompositeOperation = 'lighter';
   for (let i = 0; i < N; i++) {
-    const per = 2 * (w + h - 4 * m), s = i / N * per, a = w - 2 * m, b = h - 2 * m;
-    const [x, y] = s < a ? [-a / 2 + s, -b / 2] : s < a + b ? [a / 2, -b / 2 + s - a] : s < 2 * a + b ? [a / 2 - (s - a - b), b / 2] : [-a / 2, b / 2 - (s - 2 * a - b)];
-    const on = .45 + .55 * Math.sin(i * 1.05 - t * 9), r = h * .06 * (.8 + on * .5);
-    fc.drawImage(GLOW[on > .3 ? 1 : 0], x - r, y - r, r * 2, r * 2);
+    const s = i / N * per, w = .5 + .5 * Math.sin(i * .8 - t * 9), r = 12 + w * 11;
+    const [x, y] = s < a ? [m + s, m] : s < a + b ? [m + a, m + s - a] : s < 2 * a + b ? [m + a - (s - a - b), m + b] : [m, m + b - (s - 2 * a - b)];
+    fc.globalAlpha = on * (.35 + .65 * w); fc.drawImage(GLOW[Math.floor(i / 2 + t * 8) % 12], x - r, y - r, r * 2, r * 2);
   }
-  const cw = w * .285, ch = h * .76, gap = w * .02;
-  for (let i = 0; i < 3; i++) {
-    const x = (i - 1) * (cw + gap), u = STOP[i] - t;
-    let pos = 7;
-    if (u > 0) pos = i === 2 ? 7 - (u < 1.5 ? 2.4 * (u / 1.5) ** 1.6 : 2.4 + (u - 1.5) * 13) : 7 - u * 13;
-    else if (u > -.3) pos = 7 + Math.sin(-u / .3 * Math.PI) * .13;
-    fc.save(); fc.beginPath(); fc.roundRect(x - cw / 2, -ch / 2, cw, ch, 8); fc.clip();
-    const bg = fc.createLinearGradient(0, -ch / 2, 0, ch / 2);
-    bg.addColorStop(0, '#8b8f98'); bg.addColorStop(.25, '#fff'); bg.addColorStop(.75, '#fff'); bg.addColorStop(1, '#8b8f98');
-    fc.fillStyle = bg; fc.fillRect(x - cw / 2, -ch / 2, cw, ch);
-    fc.font = `900 ${ch * .86}px ${FONT}`; fc.textAlign = 'center'; fc.textBaseline = 'middle'; fc.lineJoin = 'round';
-    const base = Math.floor(pos);
-    for (let j = -1; j <= 2; j++) {
-      const n = base + j, d = ((n % 10) + 10) % 10, y = (pos - n) * ch * .95 + ch * .04;
-      if (Math.abs(y) > ch) continue;
-      fc.lineWidth = ch * .1; fc.strokeStyle = d === 7 ? '#6d0010' : '#12304a'; fc.strokeText(d, x, y);
-      fc.lineWidth = ch * .05; fc.strokeStyle = '#ffd84a'; fc.strokeText(d, x, y);
-      fc.fillStyle = d === 7 ? '#e8001f' : '#2a7ab8'; fc.fillText(d, x, y);
-    }
-    fc.restore();
-    fc.lineWidth = 4; fc.strokeStyle = u <= 0 ? '#ff2a45' : '#3b1500'; fc.beginPath(); fc.roundRect(x - cw / 2, -ch / 2, cw, ch, 8); fc.stroke();
-  }
-  fc.restore();
-  if (t > STOP[1] + .1 && t < BOOM) bigText('リーチ!!', fh * .45 - h * .5 - Math.min(fh * .1, 70), Math.min(fw * .17, 110), fw * .8, t - STOP[1] - .1, 'gold', .06);
+  fc.globalAlpha = 1; fc.globalCompositeOperation = 'source-over';
 }
 function fxPaint(f) {
   const t = f.t, k = +fcv.dataset.k, fade = clamp01((f.end - t) / 1.1), m = Math.hypot(fw, fh);
@@ -1314,10 +1298,10 @@ function fxPaint(f) {
   fc.fillStyle = `rgba(8,4,22,${.82 * clamp01(t / .3)})`; fc.fillRect(0, 0, fw, fh);
   // 回転する放射光
   if (boom || (f.calm && !f.draw)) {
-    const a0 = f.calm ? 0 : t * .55, on = f.calm ? .35 * clamp01(t) : clamp01((t - BOOM) / .3), rb = t > BOOM2 || f.cpuWon;
+    const a0 = f.calm ? 0 : t * .55, on = f.calm ? .35 * clamp01(t) : clamp01((t - BOOM) / .3);
     fc.save(); fc.translate(fw / 2, fh * .45); fc.globalAlpha = on;
     for (let i = 0; i < 18; i++) {
-      const a = a0 + i * Math.PI / 9, h = rb && !f.calm ? i * 40 + t * 60 : i % 2 ? 46 : 8;
+      const a = a0 + i * Math.PI / 9, h = !f.calm ? i * 40 + t * 60 : i % 2 ? 46 : 8;
       fc.fillStyle = `hsla(${h},100%,52%,.62)`; fc.beginPath(); fc.moveTo(0, 0); fc.lineTo(Math.cos(a) * m, Math.sin(a) * m); fc.lineTo(Math.cos(a + .19) * m, Math.sin(a + .19) * m); fc.fill();
     }
     fc.globalCompositeOperation = 'lighter'; const r = m * .42; fc.drawImage(GLOW[1], -r, -r, r * 2, r * 2);
@@ -1326,7 +1310,7 @@ function fxPaint(f) {
   // 勝った並び
   if (f.cells.length && t < BOOM + .2) {
     const gap = 1.3 / f.cells.length, lit = f.calm ? 99 : (t - .35) / gap + 1, q = f.cells.map(cellXY), z = S * view.s;
-    fc.globalAlpha = f.calm ? 1 - clamp01(t - .3) : 1 - .55 * clamp01((t - REEL) / .3);
+    fc.globalAlpha = f.calm ? 1 - clamp01(t - .3) : 1 - .45 * clamp01((t - BOOM + .1) / .3);
     q.forEach((p, i) => {
       if (i + 1 > lit) return;
       const pop = 1 + .7 * (1 - clamp01((lit - i - 1) * gap / .25)), s = z * pop, r = s * 1.25;
@@ -1347,9 +1331,15 @@ function fxPaint(f) {
   if (f.draw) bigText('引き分け', cy, big * .8, fw * .86, t - .3, 'silver', f.calm ? 0 : .1);
   else if (f.calm) { bigText(f.cpuWon ? 'CPU勝利' : '大勝利', cy, big, fw * .86, t - .2, 'gold', 0); bigText(side, cy + big * .8, sub, fw * .86, t - .5, 'gold', 0); }
   else {
-    drawReels(f);
-    if (t > BOOM && t < BOOM2) { bigText('大当り', cy, big, fw * .88, t - BOOM - .15, 'gold', .13); bigText(`${f.n}目達成!!`, cy + big * .82, sub * 1.15, fw * .86, t - BOOM - .8, 'gold', .05); }
-    if (t >= BOOM2) { bigText(f.cpuWon ? 'CPU大勝利' : '超大勝利', cy, big * 1.05, fw * .9, t - BOOM2 - .05, 'rainbow', .11); bigText(side + ' の勝ち', cy + big * .82, sub, fw * .86, t - BOOM2 - .7, 'gold', .04); }
+    if (boom) drawLamps(clamp01((t - BOOM) / .3), t);
+    if (boom) {
+      const p = t > BOOM2 ? 1 + .22 * Math.exp(-(t - BOOM2) * 5) : 1; // 2回目の爆発で文字もふくらむ
+      fc.save(); fc.translate(fw / 2, cy); fc.scale(p, p); fc.translate(-fw / 2, -cy);
+      bigText(f.cpuWon ? 'CPU大勝利' : '超大勝利', cy, big * 1.05, fw * .82, t - BOOM - .02, 'rainbow', .08);
+      fc.restore();
+    }
+    bigText(`${f.n}目達成!!`, cy - big * .82, sub, fw * .82, t - BOOM2 - .35, 'gold', .04);
+    bigText(side + ' の勝ち', cy + big * .82, sub, fw * .82, t - BOOM2 - .7, 'gold', .04);
   }
   drawParts(f, true);
   if (f.flash > 0) { fc.fillStyle = `rgba(255,250,225,${.85 * f.flash ** 1.5})`; fc.fillRect(0, 0, fw, fh); }
